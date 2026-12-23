@@ -214,10 +214,14 @@ function assignCanonicalCodes(entries: SymbolLength[]): {
   return { codes, lengths };
 }
 
+const COMPACT_HEADER_FLAG = 0xc000;
+const COMPACT_HAS_256_FLAG = 0x0400;
+const COMPACT_COUNT_MASK = 0x03ff;
+
 /**
  * Generalized canonical Huffman encoder over symbols in [0, alphabetSize - 1].
- * Supports byte mode (alphabetSize <= 256, 1-byte symbol header entries) and
- * wide mode (alphabetSize > 256, 2-byte symbol header entries, e.g., BWT RLE0).
+ * Automatically chooses the compact nibble-packed header (1.5 B/symbol) when
+ * maxLen <= 15, falling back to the legacy table (2–3 B/symbol) otherwise.
  */
 export function encodeCanonicalSymbols(
   symbols: Uint8Array | Uint16Array,
@@ -235,11 +239,11 @@ export function encodeCanonicalSymbols(
 
   const entries = buildCanonicalLengths(freq);
   const entryByteSize = wideSymbols ? 3 : 2;
-  const headerLen = 2 + entries.length * entryByteSize;
+  const legacyHeaderLen = 2 + entries.length * entryByteSize;
 
   // Single unique symbol: store only the symbol with bitLength = 0 and no bitstream.
   if (entries.length === 1) {
-    const header = new Uint8Array(headerLen);
+    const header = new Uint8Array(legacyHeaderLen);
     const view = new DataView(header.buffer);
     view.setUint16(0, 1, false);
     if (wideSymbols) {
@@ -252,6 +256,20 @@ export function encodeCanonicalSymbols(
     return header;
   }
 
+  let maxLen = 0;
+  let pos256 = -1;
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i].length > maxLen) maxLen = entries[i].length;
+    if (entries[i].symbol === 256) pos256 = i;
+  }
+
+  const has256 = pos256 !== -1;
+  const packedLenBytes = Math.ceil(entries.length / 2);
+  const compactHeaderLen =
+    2 + (has256 ? 2 : 0) + (entries.length - (has256 ? 1 : 0)) + packedLenBytes;
+  const useCompact = maxLen <= 15 && compactHeaderLen < legacyHeaderLen;
+  const headerLen = useCompact ? compactHeaderLen : legacyHeaderLen;
+
   const { codes, lengths } = assignCanonicalCodes(entries);
   const writer = new BitWriter(Math.max(64, Math.ceil(symbols.length * 0.75)));
   for (let i = 0; i < symbols.length; i++) {
@@ -262,17 +280,37 @@ export function encodeCanonicalSymbols(
 
   const out = new Uint8Array(headerLen + body.length);
   const view = new DataView(out.buffer);
-  view.setUint16(0, entries.length, false);
-  let offset = 2;
-  for (let i = 0; i < entries.length; i++) {
-    if (wideSymbols) {
-      view.setUint16(offset, entries[i].symbol, false);
-      view.setUint8(offset + 2, entries[i].length);
-      offset += 3;
-    } else {
-      view.setUint8(offset, entries[i].symbol);
-      view.setUint8(offset + 1, entries[i].length);
+  if (useCompact) {
+    const tag = COMPACT_HEADER_FLAG | (has256 ? COMPACT_HAS_256_FLAG : 0) | entries.length;
+    view.setUint16(0, tag, false);
+    let offset = 2;
+    if (has256) {
+      view.setUint16(offset, pos256, false);
       offset += 2;
+    }
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].symbol !== 256) {
+        out[offset++] = entries[i].symbol;
+      }
+    }
+    for (let i = 0; i < entries.length; i += 2) {
+      const hi = entries[i].length & 0x0f;
+      const lo = i + 1 < entries.length ? entries[i + 1].length & 0x0f : 0;
+      out[offset++] = (hi << 4) | lo;
+    }
+  } else {
+    view.setUint16(0, entries.length, false);
+    let offset = 2;
+    for (let i = 0; i < entries.length; i++) {
+      if (wideSymbols) {
+        view.setUint16(offset, entries[i].symbol, false);
+        view.setUint8(offset + 2, entries[i].length);
+        offset += 3;
+      } else {
+        view.setUint8(offset, entries[i].symbol);
+        view.setUint8(offset + 1, entries[i].length);
+        offset += 2;
+      }
     }
   }
   out.set(body, headerLen);
@@ -294,37 +332,91 @@ export function decodeCanonicalSymbols(
   }
 
   const wideSymbols = alphabetSize > 256;
-  const entryByteSize = wideSymbols ? 3 : 2;
   const view = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
-  const symbolCount = view.getUint16(0, false);
-
-  if (symbolCount === 0 || symbolCount > alphabetSize) {
-    throw new CompressionError('CORRUPT_DATA', `Invalid Huffman symbol count: ${symbolCount}`);
-  }
-
-  const headerLen = 2 + symbolCount * entryByteSize;
-  if (encoded.length < headerLen) {
-    throw new CompressionError('TRUNCATED_INPUT', 'Truncated Huffman code-length table');
-  }
+  const rawTag = view.getUint16(0, false);
+  const isCompact = (rawTag & COMPACT_HEADER_FLAG) === COMPACT_HEADER_FLAG;
 
   const entries: Array<{ symbol: number; length: number }> = [];
-  let offset = 2;
+  let headerLen = 0;
   let maxLen = 0;
-  for (let i = 0; i < symbolCount; i++) {
-    const symbol = wideSymbols ? view.getUint16(offset, false) : view.getUint8(offset);
-    const length = view.getUint8(offset + (wideSymbols ? 2 : 1));
-    offset += entryByteSize;
+  let symbolCount = 0;
 
-    if (symbol >= alphabetSize || length > MAX_CODE_LENGTH) {
-      throw new CompressionError(
-        'CORRUPT_DATA',
-        `Invalid Huffman table entry (symbol=${symbol}, length=${length})`,
-      );
+  if (isCompact) {
+    const has256 = (rawTag & COMPACT_HAS_256_FLAG) !== 0;
+    symbolCount = rawTag & COMPACT_COUNT_MASK;
+    if (symbolCount === 0 || symbolCount > alphabetSize) {
+      throw new CompressionError('CORRUPT_DATA', `Invalid Huffman symbol count: ${symbolCount}`);
     }
-    if (length > maxLen) {
-      maxLen = length;
+    if (has256 && !wideSymbols) {
+      throw new CompressionError('CORRUPT_DATA', 'Symbol 256 invalid for byte-mode Huffman table');
     }
-    entries.push({ symbol, length });
+
+    const packedLenBytes = Math.ceil(symbolCount / 2);
+    headerLen = 2 + (has256 ? 2 : 0) + (symbolCount - (has256 ? 1 : 0)) + packedLenBytes;
+    if (encoded.length < headerLen) {
+      throw new CompressionError('TRUNCATED_INPUT', 'Truncated compact Huffman code-length table');
+    }
+
+    let offset = 2;
+    let pos256 = -1;
+    if (has256) {
+      pos256 = view.getUint16(offset, false);
+      offset += 2;
+      if (pos256 >= symbolCount) {
+        throw new CompressionError('CORRUPT_DATA', `Invalid pos256 index in compact Huffman header: ${pos256}`);
+      }
+    }
+
+    const symbols = new Uint16Array(symbolCount);
+    for (let i = 0; i < symbolCount; i++) {
+      if (i === pos256) {
+        symbols[i] = 256;
+      } else {
+        symbols[i] = encoded[offset++];
+      }
+    }
+    for (let i = 0; i < symbolCount; i++) {
+      const byte = encoded[offset + (i >>> 1)];
+      const length = (i & 1) === 0 ? (byte >>> 4) & 0x0f : byte & 0x0f;
+      if (symbols[i] >= alphabetSize || length === 0) {
+        throw new CompressionError(
+          'CORRUPT_DATA',
+          `Invalid compact Huffman table entry (symbol=${symbols[i]}, length=${length})`,
+        );
+      }
+      if (length > maxLen) maxLen = length;
+      entries.push({ symbol: symbols[i], length });
+    }
+  } else {
+    const entryByteSize = wideSymbols ? 3 : 2;
+    symbolCount = rawTag;
+
+    if (symbolCount === 0 || symbolCount > alphabetSize) {
+      throw new CompressionError('CORRUPT_DATA', `Invalid Huffman symbol count: ${symbolCount}`);
+    }
+
+    headerLen = 2 + symbolCount * entryByteSize;
+    if (encoded.length < headerLen) {
+      throw new CompressionError('TRUNCATED_INPUT', 'Truncated Huffman code-length table');
+    }
+
+    let offset = 2;
+    for (let i = 0; i < symbolCount; i++) {
+      const symbol = wideSymbols ? view.getUint16(offset, false) : view.getUint8(offset);
+      const length = view.getUint8(offset + (wideSymbols ? 2 : 1));
+      offset += entryByteSize;
+
+      if (symbol >= alphabetSize || length > MAX_CODE_LENGTH) {
+        throw new CompressionError(
+          'CORRUPT_DATA',
+          `Invalid Huffman table entry (symbol=${symbol}, length=${length})`,
+        );
+      }
+      if (length > maxLen) {
+        maxLen = length;
+      }
+      entries.push({ symbol, length });
+    }
   }
 
   // Single unique symbol shortcut (length === 0)

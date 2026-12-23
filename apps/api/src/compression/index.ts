@@ -56,6 +56,7 @@ export interface CompressionMetrics {
   durationMs: number;
   crc32: string;
   expanded: boolean;
+  stored?: boolean;
   bwtOnly?: boolean;
 }
 
@@ -94,7 +95,9 @@ export function compress(input: Uint8Array, options: CompressOptions): CompressR
   const safeName = sanitizeFilename(options.filename);
   const checksum = crc32(input);
   let flags = 0;
+  let stored = false;
   let payload: Uint8Array;
+  const bwtOnly = options.algorithm === 'bwt' && Boolean(options.bwtOnly);
 
   switch (options.algorithm) {
     case 'huffman':
@@ -104,7 +107,6 @@ export function compress(input: Uint8Array, options: CompressOptions): CompressR
       payload = compressLzw(input, options.lzwMaxBits ?? DEFAULT_LZW_MAX_BITS);
       break;
     case 'bwt': {
-      const bwtOnly = Boolean(options.bwtOnly);
       flags = CMPZ_FLAGS.CHUNKED_BLOCKS | (bwtOnly ? CMPZ_FLAGS.BWT_ONLY : 0);
       payload = compressBwt(input, {
         blockSize: options.bwtBlockSize ?? DEFAULT_BWT_BLOCK_SIZE,
@@ -117,6 +119,14 @@ export function compress(input: Uint8Array, options: CompressOptions): CompressR
         'UNSUPPORTED_ALGORITHM',
         `Unsupported algorithm: ${String(options.algorithm)}`,
       );
+  }
+
+  // Automatic STORED fallback: never let an algorithm inflate payload bytes
+  // (critical for small files, random data, and already-compressed binaries).
+  if (!bwtOnly && input.length > 0 && payload.length >= input.length) {
+    payload = input;
+    flags = (flags & ~CMPZ_FLAGS.CHUNKED_BLOCKS) | CMPZ_FLAGS.STORED;
+    stored = true;
   }
 
   const data = encodeContainer(
@@ -145,7 +155,8 @@ export function compress(input: Uint8Array, options: CompressOptions): CompressR
       durationMs,
       crc32: formatCrc32Hex(checksum),
       expanded: input.length > 0 && data.length >= input.length,
-      ...(options.algorithm === 'bwt' ? { bwtOnly: Boolean(options.bwtOnly) } : {}),
+      stored,
+      ...(options.algorithm === 'bwt' ? { bwtOnly } : {}),
     },
   };
 }
@@ -159,24 +170,35 @@ export function decompress(
   const header = decodeContainerHeader(input, maxBytes);
   const payload = input.subarray(header.payloadOffset);
 
+  const isStored = (header.flags & CMPZ_FLAGS.STORED) !== 0;
   let data: Uint8Array;
-  switch (header.algorithm) {
-    case 'huffman':
-      data = decompressHuffman(payload, header.originalSize);
-      break;
-    case 'lzw':
-      data = decompressLzw(payload, header.originalSize);
-      break;
-    case 'bwt': {
-      const bwtOnly = (header.flags & CMPZ_FLAGS.BWT_ONLY) !== 0;
-      data = decompressBwt(payload, header.originalSize, bwtOnly);
-      break;
-    }
-    default:
+  if (isStored) {
+    if (payload.length !== header.originalSize) {
       throw new CompressionError(
-        'UNSUPPORTED_ALGORITHM',
-        `Unsupported CMPZ algorithm: ${header.algorithm}`,
+        'CORRUPT_DATA',
+        `Stored payload length mismatch (${payload.length} !== ${header.originalSize})`,
       );
+    }
+    data = payload.slice();
+  } else {
+    switch (header.algorithm) {
+      case 'huffman':
+        data = decompressHuffman(payload, header.originalSize);
+        break;
+      case 'lzw':
+        data = decompressLzw(payload, header.originalSize);
+        break;
+      case 'bwt': {
+        const bwtOnly = (header.flags & CMPZ_FLAGS.BWT_ONLY) !== 0;
+        data = decompressBwt(payload, header.originalSize, bwtOnly);
+        break;
+      }
+      default:
+        throw new CompressionError(
+          'UNSUPPORTED_ALGORITHM',
+          `Unsupported CMPZ algorithm: ${header.algorithm}`,
+        );
+    }
   }
 
   const actualCrc = crc32(data);

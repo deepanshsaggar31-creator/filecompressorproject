@@ -10,4 +10,5 @@ export const EXPOSED_HEADERS = [
   'X-Duration-Ms',
   'X-CRC32',
   'X-Expanded',
+  'X-Stored',
 ];

@@ -171,8 +171,50 @@ describe('Phase 1 — Compression Core (CMPZ + Huffman + LZW + BWT)', () => {
       for (const algorithm of algorithms) {
         const result = compress(random, { algorithm, filename: 'noise.bin' });
         expect(result.metrics.expanded).toBe(true);
+        expect(result.metrics.stored).toBe(true);
+        // Stored fallback guarantees payload never exceeds raw input bytes.
+        const headerBytes = 22 + Buffer.byteLength('noise.bin', 'utf8');
+        expect(result.data.length).toBe(headerBytes + random.length);
         expectExactBytes(decompress(result.data).data, random);
       }
+    });
+
+    it('prevents algorithm payload inflation on tiny and incompressible small files', () => {
+      const tiny = toBytes('hello world test');
+      const random200 = createDeterministicRandomBytes(200, 0x13579bdf);
+      for (const input of [tiny, random200]) {
+        for (const algorithm of algorithms) {
+          const result = compress(input, { algorithm, filename: 'tiny.txt' });
+          const headerBytes = 22 + Buffer.byteLength('tiny.txt', 'utf8');
+          const payloadBytes = result.data.length - headerBytes;
+          expect(payloadBytes).toBeLessThanOrEqual(input.length);
+          expectExactBytes(decompress(result.data).data, input);
+        }
+      }
+    });
+
+    it('handles BWT compact wide-symbol Huffman table including symbol 256', () => {
+      // Craft an input containing all 256 bytes plus repeated runs so MTF emits 255 -> RLE0 symbol 256
+      const parts: number[] = [];
+      for (let r = 0; r < 12; r++) {
+        for (let b = 0; b < 256; b++) parts.push(b);
+        for (let z = 0; z < 64; z++) parts.push(0);
+      }
+      const data = Uint8Array.from(parts);
+      const compressed = compress(data, { algorithm: 'bwt', filename: 'wide.bin' });
+      expect(compressed.metrics.outputSize).toBeLessThan(data.length);
+      expectExactBytes(decompress(compressed.data).data, data);
+    });
+
+    it('handles LZW ASCII 8-bit mode and non-ASCII UTF-8 seamlessly', () => {
+      const ascii = toBytes('Structured JSON log entry with repeated keys {"ok":true}\n'.repeat(20));
+      const asciiCmpz = compress(ascii, { algorithm: 'lzw', lzwMaxBits: 9, filename: 'ascii.log' });
+      expect(asciiCmpz.metrics.expanded).toBe(false);
+      expectExactBytes(decompress(asciiCmpz.data).data, ascii);
+
+      const utf8 = toBytes('UTF-8 café 🚀 圧縮 данных — repeat '.repeat(30));
+      const utf8Cmpz = compress(utf8, { algorithm: 'lzw', lzwMaxBits: 10, filename: 'utf8.txt' });
+      expectExactBytes(decompress(utf8Cmpz.data).data, utf8);
     });
   });
 

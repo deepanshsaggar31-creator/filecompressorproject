@@ -1,9 +1,13 @@
 import { BitReader, BitWriter } from '../format/bit-io';
 import { CompressionError } from '../format/errors';
 
+const LZW_ASCII_FLAG = 0x80;
 const CLEAR_CODE = 256;
 const FIRST_DICT_CODE = 257;
 const INITIAL_BIT_WIDTH = 9;
+const ASCII_CLEAR_CODE = 128;
+const ASCII_FIRST_DICT_CODE = 129;
+const ASCII_INITIAL_BIT_WIDTH = 8;
 export const DEFAULT_LZW_MAX_BITS = 12;
 export const MIN_LZW_MAX_BITS = 9;
 export const MAX_LZW_MAX_BITS = 16;
@@ -79,12 +83,26 @@ export function compressLzw(input: Uint8Array, maxBits = DEFAULT_LZW_MAX_BITS): 
     return new Uint8Array([maxBits]);
   }
 
+  // Use compact 7-bit ASCII mode (8-bit initial codes instead of 9-bit) when all bytes <= 127.
+  // Saves 1 bit (12.5%) on every literal code for prose, JSON, CSV, logs, and source code.
+  let asciiMode = true;
+  for (let i = 0; i < input.length; i++) {
+    if (input[i] > 127) {
+      asciiMode = false;
+      break;
+    }
+  }
+
+  const clearCode = asciiMode ? ASCII_CLEAR_CODE : CLEAR_CODE;
+  const firstDictCode = asciiMode ? ASCII_FIRST_DICT_CODE : FIRST_DICT_CODE;
+  const initialBitWidth = asciiMode ? ASCII_INITIAL_BIT_WIDTH : INITIAL_BIT_WIDTH;
+
   const maxDictSize = 1 << maxBits;
   const table = new LzwEncoderTable(maxDictSize);
   const writer = new BitWriter(Math.max(64, Math.ceil(input.length * 0.75)));
 
-  let bitWidth = INITIAL_BIT_WIDTH;
-  let nextCode = FIRST_DICT_CODE;
+  let bitWidth = initialBitWidth;
+  let nextCode = firstDictCode;
   let prefix = input[0];
 
   for (let i = 1; i < input.length; i++) {
@@ -105,10 +123,10 @@ export function compressLzw(input: Uint8Array, maxBits = DEFAULT_LZW_MAX_BITS): 
       prefix = byte;
     } else {
       // Dictionary full: emit CLEAR code and reset for a fresh phrase starting at `byte`.
-      writer.writeBits(CLEAR_CODE, bitWidth);
+      writer.writeBits(clearCode, bitWidth);
       table.clear();
-      nextCode = FIRST_DICT_CODE;
-      bitWidth = INITIAL_BIT_WIDTH;
+      nextCode = firstDictCode;
+      bitWidth = initialBitWidth;
       prefix = byte;
     }
   }
@@ -117,7 +135,7 @@ export function compressLzw(input: Uint8Array, maxBits = DEFAULT_LZW_MAX_BITS): 
   const bitstream = writer.finish();
 
   const out = new Uint8Array(1 + bitstream.length);
-  out[0] = maxBits;
+  out[0] = (asciiMode ? LZW_ASCII_FLAG : 0) | maxBits;
   out.set(bitstream, 1);
   return out;
 }
@@ -127,10 +145,15 @@ export function decompressLzw(payload: Uint8Array, expectedSize: number): Uint8A
     throw new CompressionError('TRUNCATED_INPUT', 'Missing LZW maxBits header byte');
   }
 
-  const maxBits = payload[0];
+  const asciiMode = (payload[0] & LZW_ASCII_FLAG) !== 0;
+  const maxBits = payload[0] & 0x7f;
   if (maxBits < MIN_LZW_MAX_BITS || maxBits > MAX_LZW_MAX_BITS) {
     throw new CompressionError('CORRUPT_DATA', `Invalid LZW maxBits in header: ${maxBits}`);
   }
+
+  const clearCode = asciiMode ? ASCII_CLEAR_CODE : CLEAR_CODE;
+  const firstDictCode = asciiMode ? ASCII_FIRST_DICT_CODE : FIRST_DICT_CODE;
+  const initialBitWidth = asciiMode ? ASCII_INITIAL_BIT_WIDTH : INITIAL_BIT_WIDTH;
 
   const out = new Uint8Array(expectedSize);
   if (expectedSize === 0) {
@@ -143,7 +166,7 @@ export function decompressLzw(payload: Uint8Array, expectedSize: number): Uint8A
   const stack = new Uint8Array(maxDictSize);
 
   const resetTable = (): void => {
-    for (let i = 0; i < 256; i++) {
+    for (let i = 0; i < clearCode; i++) {
       parent[i] = -1;
       charAt[i] = i;
     }
@@ -152,8 +175,8 @@ export function decompressLzw(payload: Uint8Array, expectedSize: number): Uint8A
   resetTable();
   const reader = new BitReader(payload, 1);
 
-  let bitWidth = INITIAL_BIT_WIDTH;
-  let nextCode = FIRST_DICT_CODE;
+  let bitWidth = initialBitWidth;
+  let nextCode = firstDictCode;
   let outPos = 0;
 
   // Decode a phrase into `stack` in reverse order; returns length and first byte.
@@ -180,7 +203,7 @@ export function decompressLzw(payload: Uint8Array, expectedSize: number): Uint8A
   };
 
   let prevCode = reader.readBits(bitWidth);
-  if (prevCode >= 256) {
+  if (prevCode >= clearCode) {
     throw new CompressionError('CORRUPT_DATA', `Invalid initial LZW code: ${prevCode}`);
   }
   out[outPos++] = prevCode;
@@ -189,16 +212,16 @@ export function decompressLzw(payload: Uint8Array, expectedSize: number): Uint8A
   while (outPos < expectedSize) {
     const code = reader.readBits(bitWidth);
 
-    if (code === CLEAR_CODE) {
+    if (code === clearCode) {
       resetTable();
-      nextCode = FIRST_DICT_CODE;
-      bitWidth = INITIAL_BIT_WIDTH;
+      nextCode = firstDictCode;
+      bitWidth = initialBitWidth;
 
       if (outPos >= expectedSize) {
         break;
       }
       prevCode = reader.readBits(bitWidth);
-      if (prevCode >= 256) {
+      if (prevCode >= clearCode) {
         throw new CompressionError('CORRUPT_DATA', `Invalid LZW code after CLEAR: ${prevCode}`);
       }
       out[outPos++] = prevCode;
@@ -207,7 +230,7 @@ export function decompressLzw(payload: Uint8Array, expectedSize: number): Uint8A
     }
 
     let firstByte: number;
-    if (code < nextCode && code !== CLEAR_CODE) {
+    if (code < nextCode && code !== clearCode) {
       const phrase = decodePhrase(code);
       firstByte = phrase.firstByte;
       emitStack(phrase.length);

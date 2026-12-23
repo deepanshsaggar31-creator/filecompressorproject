@@ -496,6 +496,7 @@ export async function compressFile(
       const crc32 = (res.headers.get('X-CRC32') || '').toUpperCase() || '00000000';
       const durationMs = Number(res.headers.get('X-Duration-Ms')) || 1;
       const expanded = res.headers.get('X-Expanded') === 'true' || outBytes > origBytes;
+      const stored = res.headers.get('X-Stored') === 'true';
       const jobId = res.headers.get('X-Job-Id') || `live-${Date.now()}`;
       const outputFilename = `${file.name}.cmpz`;
 
@@ -512,6 +513,7 @@ export async function compressFile(
         durationMs,
         crc32,
         expanded,
+        stored,
         bwtOnly: options.bwtOnly,
         blob,
         createdAt: new Date().toISOString(),

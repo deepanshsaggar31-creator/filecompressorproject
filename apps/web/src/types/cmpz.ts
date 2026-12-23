@@ -22,6 +22,7 @@ export interface CompressionResult {
   durationMs: number;
   crc32: string;
   expanded: boolean;
+  stored?: boolean;
   bwtOnly?: boolean;
   blob: Blob;
   createdAt: string;

@@ -266,6 +266,35 @@ export function rle0Decode(symbols: Uint16Array, expectedBlockLen: number): Uint
   return out;
 }
 
+const BWT_COMPACT_SINGLE_BLOCK = 0x80;
+
+function writeVarint(target: number[], value: number): void {
+  let v = value >>> 0;
+  while (v >= 0x80) {
+    target.push((v & 0x7f) | 0x80);
+    v >>>= 7;
+  }
+  target.push(v);
+}
+
+function readVarint(bytes: Uint8Array, offset: number): { value: number; nextOffset: number } {
+  let result = 0;
+  let shift = 0;
+  let pos = offset;
+  while (pos < bytes.length) {
+    const byte = bytes[pos++];
+    result |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) {
+      return { value: result >>> 0, nextOffset: pos };
+    }
+    shift += 7;
+    if (shift > 35) {
+      throw new CompressionError('CORRUPT_DATA', 'BWT varint overflow');
+    }
+  }
+  throw new CompressionError('TRUNCATED_INPUT', 'Truncated BWT compact header varint');
+}
+
 export interface BwtOptions {
   blockSize?: number;
   bwtOnly?: boolean;
@@ -292,6 +321,23 @@ export function compressBwt(input: Uint8Array, options: BwtOptions = {}): Uint8A
     view.setUint32(0, blockSize, false);
     view.setUint32(4, 0, false); // blockCount = 0
     return emptyHeader;
+  }
+
+  // Compact single-block encoding: cuts 24B fixed header down to 3–5B for files <= blockSize.
+  if (!bwtOnly && input.length <= blockSize) {
+    const { transformed, primaryIndex } = forwardBwt(input);
+    const mtf = mtfEncode(transformed);
+    const rle = rle0Encode(mtf);
+    const huff = encodeCanonicalSymbols(rle, RLE0_ALPHABET_SIZE);
+
+    const header: number[] = [BWT_COMPACT_SINGLE_BLOCK];
+    writeVarint(header, primaryIndex);
+    writeVarint(header, rle.length);
+
+    const out = new Uint8Array(header.length + huff.length);
+    out.set(header, 0);
+    out.set(huff, header.length);
+    return out;
   }
 
   const chunks: Uint8Array[] = [];
@@ -348,6 +394,22 @@ export function decompressBwt(
   expectedSize: number,
   bwtOnly: boolean,
 ): Uint8Array {
+  if (payload.length < 1) {
+    throw new CompressionError('TRUNCATED_INPUT', 'Truncated BWT payload header');
+  }
+
+  // Compact single-block header (bit 7 set; legacy v1 blockSize <= 512 KB starts with 0x00)
+  if (!bwtOnly && (payload[0] & BWT_COMPACT_SINGLE_BLOCK) !== 0) {
+    const pIdx = readVarint(payload, 1);
+    const rleLen = readVarint(payload, pIdx.nextOffset);
+    const huffBytes = payload.subarray(rleLen.nextOffset);
+
+    const rle = decodeCanonicalSymbols(huffBytes, rleLen.value, RLE0_ALPHABET_SIZE);
+    const mtf = rle0Decode(rle, expectedSize);
+    const transformed = mtfDecode(mtf);
+    return inverseBwt(transformed, pIdx.value);
+  }
+
   if (payload.length < 8) {
     throw new CompressionError('TRUNCATED_INPUT', 'Truncated BWT payload header');
   }

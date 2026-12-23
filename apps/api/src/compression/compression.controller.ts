@@ -135,6 +135,7 @@ export class CompressionController {
     res.setHeader('X-Duration-Ms', String(result.metrics.durationMs));
     res.setHeader('X-CRC32', result.metrics.crc32);
     res.setHeader('X-Expanded', String(result.metrics.expanded));
+    res.setHeader('X-Stored', String(Boolean(result.metrics.stored)));
     if (jobId) {
       res.setHeader('X-Job-Id', jobId);
     }

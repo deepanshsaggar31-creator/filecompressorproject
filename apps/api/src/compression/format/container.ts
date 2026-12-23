@@ -16,6 +16,7 @@ export type AlgorithmName = 'huffman' | 'lzw' | 'bwt';
 export const CMPZ_FLAGS = {
   BWT_ONLY: 0x01,
   CHUNKED_BLOCKS: 0x02,
+  STORED: 0x04,
 } as const;
 
 export const FIXED_HEADER_SIZE = 22; // 4 magic + 1 ver + 1 algo + 1 flags + 1 res + 8 size + 4 crc + 2 nameLen
