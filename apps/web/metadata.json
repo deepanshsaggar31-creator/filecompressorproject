@@ -1,0 +1,6 @@
+{
+  "name": "Light Tunnel",
+  "description": "Interactive WebGL2 fiber-optic light tunnel animation powered by the React Bits LightTunnel shader with live presets and parameter controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

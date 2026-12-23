@@ -1,0 +1,27 @@
+{
+  "name": "@compression-tool/web",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port=5173 --host=127.0.0.1",
+    "build": "vite build",
+    "preview": "vite preview --port=4174 --host=127.0.0.1",
+    "check": "svelte-check --tsconfig ./tsconfig.json"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.49.1",
+    "lucide-svelte": "^0.511.0"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^5.0.3",
+    "@tailwindcss/vite": "^4.1.0",
+    "@tsconfig/svelte": "^5.0.4",
+    "@types/node": "^22.14.0",
+    "svelte": "^5.20.0",
+    "svelte-check": "^4.1.4",
+    "tailwindcss": "^4.1.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.2.0"
+  }
+}

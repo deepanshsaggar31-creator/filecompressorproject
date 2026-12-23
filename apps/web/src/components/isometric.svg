@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <!-- Bold faceted isometric cube mark for Cmpz Studio -->
+  <!-- Top diamond face -->
+  <path
+    d="M128 20L220 73L128 126L36 73L128 20Z"
+    fill="#000000"
+  />
+  <!-- Left isometric face -->
+  <path
+    d="M28 87L120 140V236L28 183V87Z"
+    fill="#000000"
+  />
+  <!-- Right isometric face -->
+  <path
+    d="M228 87V183L136 236V140L228 87Z"
+    fill="#000000"
+  />
+</svg>
