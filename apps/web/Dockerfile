@@ -13,9 +13,10 @@ RUN npm run build && rm -f /app/dist/config.json
 
 FROM nginx:1.27-alpine AS runtime
 
-ENV API_UPSTREAM=http://api:3000
+ENV PORT=8080
+ENV API_UPSTREAM=
 ENV API_BASE_URL=/api
-ENV NGINX_ENVSUBST_FILTER=API_UPSTREAM
+ENV NGINX_ENVSUBST_FILTER=PORT
 
 COPY nginx/default.conf.template /etc/nginx/templates/default.conf.template
 COPY nginx/docker-entrypoint.sh /docker-entrypoint.d/99-runtime-config.sh
