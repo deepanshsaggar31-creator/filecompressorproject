@@ -13,6 +13,11 @@ import {
   rle0Encode,
   sanitizeFilename,
 } from '../src/compression';
+import {
+  CMPZ_MAGIC,
+  CMPZ_VERSION,
+  getCompactHeaderSize,
+} from '../src/compression/format/container';
 
 function toBytes(text: string): Uint8Array {
   return new TextEncoder().encode(text);
@@ -173,7 +178,7 @@ describe('Phase 1 — Compression Core (CMPZ + Huffman + LZW + BWT)', () => {
         expect(result.metrics.expanded).toBe(true);
         expect(result.metrics.stored).toBe(true);
         // Stored fallback guarantees payload never exceeds raw input bytes.
-        const headerBytes = 22 + Buffer.byteLength('noise.bin', 'utf8');
+        const headerBytes = getCompactHeaderSize(random.length, Buffer.byteLength('noise.bin', 'utf8'));
         expect(result.data.length).toBe(headerBytes + random.length);
         expectExactBytes(decompress(result.data).data, random);
       }
@@ -185,12 +190,80 @@ describe('Phase 1 — Compression Core (CMPZ + Huffman + LZW + BWT)', () => {
       for (const input of [tiny, random200]) {
         for (const algorithm of algorithms) {
           const result = compress(input, { algorithm, filename: 'tiny.txt' });
-          const headerBytes = 22 + Buffer.byteLength('tiny.txt', 'utf8');
+          const headerBytes = getCompactHeaderSize(input.length, Buffer.byteLength('tiny.txt', 'utf8'));
           const payloadBytes = result.data.length - headerBytes;
           expect(payloadBytes).toBeLessThanOrEqual(input.length);
           expectExactBytes(decompress(result.data).data, input);
         }
       }
+    });
+
+    it('shrinks realistic ~160-byte files across all three algorithms', () => {
+      const fixtures: Array<[string, Uint8Array]> = [
+        [
+          'prose-160B',
+          toBytes(
+            'Hello world! This is a short sample text file that demonstrates lossless compression across Huffman, LZW, and Burrows-Wheeler algorithms for testing small file',
+          ),
+        ],
+        ['repeat-160B', toBytes('Cmpz Studio lossless compression test. '.repeat(5).slice(0, 160))],
+        [
+          'json-160B',
+          toBytes(
+            '{"id":101,"user":"deepansh","status":"ok","algo":"bwt","ratio":0.42,"crc":"0BB16F26","items":["alpha","beta","alpha","beta","alpha"],"ok":true,"note":"test test"}',
+          ),
+        ],
+        [
+          'logs-160B',
+          toBytes(
+            '[INFO] worker=1 ok status=200\n[INFO] worker=1 ok status=200\n[INFO] worker=1 ok status=200\n[INFO] worker=2 ok status=200\n[INFO] worker=2 ok status=200\n[INFO] ok 200',
+          ),
+        ],
+      ];
+
+      for (const [_name, input] of fixtures) {
+        for (const algorithm of algorithms) {
+          const result = compress(input, { algorithm, filename: 'test.txt' });
+          expect(result.data.length).toBeLessThan(input.length);
+          expect(result.metrics.expanded).toBe(false);
+          expectExactBytes(decompress(result.data).data, input);
+        }
+      }
+    });
+
+    it('handles LZW compact-alphabet edge cases (2, 3, and 126 unique bytes)', () => {
+      const twoChars = toBytes('ABABBAABBABBBAAABBB'.repeat(10));
+      const threeChars = toBytes('ABCACBBACABCBAC'.repeat(12));
+      const manyArr: number[] = [];
+      for (let r = 0; r < 6; r++) {
+        for (let b = 0; b < 126; b++) manyArr.push(b);
+      }
+      const manyChars = Uint8Array.from(manyArr);
+      for (const input of [twoChars, threeChars, manyChars]) {
+        const compressed = compress(input, { algorithm: 'lzw', filename: 'edge.txt' });
+        expectExactBytes(decompress(compressed.data).data, input);
+      }
+    });
+
+    it('decodes legacy v1 CMPZ containers for backwards compatibility', () => {
+      const payload = toBytes('legacy v1 stored payload');
+      const name = toBytes('old.txt');
+      const header = new Uint8Array(22 + name.length + payload.length);
+      const view = new DataView(header.buffer);
+      header.set(CMPZ_MAGIC, 0);
+      view.setUint8(4, CMPZ_VERSION); // v1
+      view.setUint8(5, 0x01); // huffman
+      view.setUint8(6, 0x04); // STORED
+      view.setUint8(7, 0x00);
+      view.setBigUint64(8, BigInt(payload.length), false);
+      view.setUint32(16, crc32(payload), false);
+      view.setUint16(20, name.length, false);
+      header.set(name, 22);
+      header.set(payload, 22 + name.length);
+
+      const restored = decompress(header);
+      expect(restored.metrics.filename).toBe('old.txt');
+      expectExactBytes(restored.data, payload);
     });
 
     it('handles BWT compact wide-symbol Huffman table including symbol 256', () => {
@@ -239,7 +312,7 @@ describe('Phase 1 — Compression Core (CMPZ + Huffman + LZW + BWT)', () => {
 
     it('detects CRC-32 mismatch when header CRC is altered', () => {
       const compressed = compress(toBytes('verify crc integrity'), { algorithm: 'lzw' }).data.slice();
-      compressed[19] ^= 0xff; // flip CRC-32 byte in header
+      compressed[8] ^= 0xff; // flip CRC-32 byte inside compact v2 header (magic 4 + ver 1 + meta 1 + varint 1 = offset 7..10)
       try {
         decompress(compressed);
         throw new Error('Expected CRC_MISMATCH error');

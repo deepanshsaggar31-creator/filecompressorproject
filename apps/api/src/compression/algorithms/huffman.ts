@@ -214,7 +214,9 @@ function assignCanonicalCodes(entries: SymbolLength[]): {
   return { codes, lengths };
 }
 
+const RANGE_MASK_HEADER_FLAG = 0x8000;
 const COMPACT_HEADER_FLAG = 0xc000;
+const HEADER_MODE_MASK = 0xc000;
 const COMPACT_HAS_256_FLAG = 0x0400;
 const COMPACT_COUNT_MASK = 0x03ff;
 
@@ -267,8 +269,30 @@ export function encodeCanonicalSymbols(
   const packedLenBytes = Math.ceil(entries.length / 2);
   const compactHeaderLen =
     2 + (has256 ? 2 : 0) + (entries.length - (has256 ? 1 : 0)) + packedLenBytes;
-  const useCompact = maxLen <= 15 && compactHeaderLen < legacyHeaderLen;
-  const headerLen = useCompact ? compactHeaderLen : legacyHeaderLen;
+
+  let minSym = 255;
+  let maxSym = 0;
+  if (!wideSymbols && maxLen <= 15) {
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].symbol < minSym) minSym = entries[i].symbol;
+      if (entries[i].symbol > maxSym) maxSym = entries[i].symbol;
+    }
+  }
+  const maskByteCount =
+    !wideSymbols && maxLen <= 15 ? Math.floor((maxSym - minSym) / 8) + 1 : 0;
+  const rangeMaskHeaderLen = 2 + 1 + 1 + maskByteCount + packedLenBytes;
+
+  const canUseCompact = maxLen <= 15 && compactHeaderLen < legacyHeaderLen;
+  const canUseRangeMask =
+    !wideSymbols &&
+    maxLen <= 15 &&
+    rangeMaskHeaderLen < legacyHeaderLen &&
+    rangeMaskHeaderLen < compactHeaderLen;
+  const headerLen = canUseRangeMask
+    ? rangeMaskHeaderLen
+    : canUseCompact
+      ? compactHeaderLen
+      : legacyHeaderLen;
 
   const { codes, lengths } = assignCanonicalCodes(entries);
   const writer = new BitWriter(Math.max(64, Math.ceil(symbols.length * 0.75)));
@@ -280,7 +304,23 @@ export function encodeCanonicalSymbols(
 
   const out = new Uint8Array(headerLen + body.length);
   const view = new DataView(out.buffer);
-  if (useCompact) {
+  if (canUseRangeMask) {
+    // Bitmask-range header (0x8000 | count): saves ~15–20 B on small ASCII text/JSON/log files.
+    const ascEntries = entries.slice().sort((a, b) => a.symbol - b.symbol);
+    view.setUint16(0, RANGE_MASK_HEADER_FLAG | ascEntries.length, false);
+    out[2] = minSym;
+    out[3] = maskByteCount;
+    for (let i = 0; i < ascEntries.length; i++) {
+      const delta = ascEntries[i].symbol - minSym;
+      out[4 + (delta >>> 3)] |= 1 << (delta & 7);
+    }
+    let offset = 4 + maskByteCount;
+    for (let i = 0; i < ascEntries.length; i += 2) {
+      const hi = ascEntries[i].length & 0x0f;
+      const lo = i + 1 < ascEntries.length ? ascEntries[i + 1].length & 0x0f : 0;
+      out[offset++] = (hi << 4) | lo;
+    }
+  } else if (canUseCompact) {
     const tag = COMPACT_HEADER_FLAG | (has256 ? COMPACT_HAS_256_FLAG : 0) | entries.length;
     view.setUint16(0, tag, false);
     let offset = 2;
@@ -334,14 +374,63 @@ export function decodeCanonicalSymbols(
   const wideSymbols = alphabetSize > 256;
   const view = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
   const rawTag = view.getUint16(0, false);
-  const isCompact = (rawTag & COMPACT_HEADER_FLAG) === COMPACT_HEADER_FLAG;
+  const modeBits = rawTag & HEADER_MODE_MASK;
+  const isRangeMask = modeBits === RANGE_MASK_HEADER_FLAG;
+  const isCompact = modeBits === COMPACT_HEADER_FLAG;
 
   const entries: Array<{ symbol: number; length: number }> = [];
   let headerLen = 0;
   let maxLen = 0;
   let symbolCount = 0;
 
-  if (isCompact) {
+  if (isRangeMask) {
+    symbolCount = rawTag & COMPACT_COUNT_MASK;
+    if (wideSymbols || symbolCount === 0 || symbolCount > 256) {
+      throw new CompressionError('CORRUPT_DATA', `Invalid range-mask Huffman header count: ${symbolCount}`);
+    }
+    if (encoded.length < 4) {
+      throw new CompressionError('TRUNCATED_INPUT', 'Truncated range-mask Huffman header');
+    }
+    const minSym = encoded[2];
+    const maskByteCount = encoded[3];
+    if (maskByteCount === 0 || maskByteCount > 32) {
+      throw new CompressionError('CORRUPT_DATA', `Invalid range-mask Huffman width: ${maskByteCount}`);
+    }
+    const packedLenBytes = Math.ceil(symbolCount / 2);
+    headerLen = 4 + maskByteCount + packedLenBytes;
+    if (encoded.length < headerLen) {
+      throw new CompressionError('TRUNCATED_INPUT', 'Truncated range-mask Huffman table');
+    }
+    const symbols: number[] = [];
+    for (let byteIdx = 0; byteIdx < maskByteCount; byteIdx++) {
+      const mask = encoded[4 + byteIdx];
+      for (let bit = 0; bit < 8; bit++) {
+        if ((mask & (1 << bit)) !== 0) {
+          const sym = minSym + byteIdx * 8 + bit;
+          if (sym >= alphabetSize) {
+            throw new CompressionError('CORRUPT_DATA', `Out-of-range symbol in Huffman bitmask: ${sym}`);
+          }
+          symbols.push(sym);
+        }
+      }
+    }
+    if (symbols.length !== symbolCount) {
+      throw new CompressionError(
+        'CORRUPT_DATA',
+        `Huffman bitmask count mismatch (${symbols.length} !== ${symbolCount})`,
+      );
+    }
+    const lenOffset = 4 + maskByteCount;
+    for (let i = 0; i < symbolCount; i++) {
+      const byte = encoded[lenOffset + (i >>> 1)];
+      const length = (i & 1) === 0 ? (byte >>> 4) & 0x0f : byte & 0x0f;
+      if (length === 0) {
+        throw new CompressionError('CORRUPT_DATA', `Zero length in range-mask Huffman table`);
+      }
+      if (length > maxLen) maxLen = length;
+      entries.push({ symbol: symbols[i], length });
+    }
+  } else if (isCompact) {
     const has256 = (rawTag & COMPACT_HAS_256_FLAG) !== 0;
     symbolCount = rawTag & COMPACT_COUNT_MASK;
     if (symbolCount === 0 || symbolCount > alphabetSize) {

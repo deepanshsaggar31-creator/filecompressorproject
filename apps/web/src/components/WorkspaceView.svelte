@@ -484,9 +484,9 @@
               <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
               <div>
                 {#if singleDoneResult.stored}
-                  <span class="font-semibold tabular-mono">STORED RAW</span> — Payload was stored uncompressed (no algorithm bloat). The extra bytes are only the <span class="tabular-mono">.cmpz</span> integrity header (magic, algorithm, filename &amp; CRC-32 checksum).
+                  <span class="font-semibold tabular-mono">STORED RAW</span> — Payload was stored uncompressed (no algorithm bloat). The extra bytes are only the compact <span class="tabular-mono">.cmpz</span> integrity header (magic, algorithm, filename &amp; CRC-32 checksum).
                 {:else}
-                  <span class="font-semibold tabular-mono">EXPANDED</span> — Payload was compressed, but the <span class="tabular-mono">.cmpz</span> integrity header (22 B + filename &amp; CRC-32) exceeded the bytes saved on this very small file.
+                  <span class="font-semibold tabular-mono">EXPANDED</span> — Payload was compressed, but the compact <span class="tabular-mono">.cmpz</span> integrity header (filename &amp; CRC-32) exceeded the bytes saved on this very small file.
                 {/if}
               </div>
             </div>

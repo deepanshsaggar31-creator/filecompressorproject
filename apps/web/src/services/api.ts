@@ -543,10 +543,13 @@ export async function compressFile(
   const rawBytes = new Uint8Array(await file.arrayBuffer());
   const crcNum = computeCrc32(rawBytes);
   const crcHex = crcNum.toString(16).toUpperCase().padStart(8, '0');
-  const payload = await compressBytesBrowser(rawBytes);
+  const compressedPayload = await compressBytesBrowser(rawBytes);
+  const stored = rawBytes.length > 0 && compressedPayload.length >= rawBytes.length;
+  const payload = stored ? rawBytes : compressedPayload;
   const container = encodeCmpzContainer({
     algorithm,
     bwtOnly: options.bwtOnly,
+    stored,
     originalBytes: rawBytes.length,
     crc32: crcNum,
     originalFilename: file.name,
@@ -594,6 +597,7 @@ export async function compressFile(
     durationMs,
     crc32: crcHex,
     expanded,
+    stored,
     bwtOnly: options.bwtOnly,
     blob,
     createdAt,
@@ -683,7 +687,9 @@ export async function decompressFile(file: File): Promise<CompressionResult> {
 
   let restored: Uint8Array;
   try {
-    restored = await decompressBytesBrowser(header.payload);
+    restored = header.stored
+      ? header.payload.slice()
+      : await decompressBytesBrowser(header.payload);
   } catch {
     throw new CmpzApiError(mapHttpError(422, 'Corrupted compressed stream inside .cmpz container.'));
   }

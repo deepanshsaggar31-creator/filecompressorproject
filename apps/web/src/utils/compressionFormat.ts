@@ -94,6 +94,7 @@ const CMPZ_VERSION = 1;
 export interface EncodedCmpzHeader {
   algorithm: AlgorithmId;
   bwtOnly: boolean;
+  stored?: boolean;
   originalBytes: number;
   crc32: number;
   originalFilename: string;
@@ -115,7 +116,7 @@ export function encodeCmpzContainer(input: EncodedCmpzHeader): Uint8Array {
   out.set(CMPZ_MAGIC, 0);
   view.setUint8(4, CMPZ_VERSION);
   view.setUint8(5, algorithmToCode(input.algorithm));
-  view.setUint8(6, input.bwtOnly ? 1 : 0);
+  view.setUint8(6, (input.bwtOnly ? 1 : 0) | (input.stored ? 4 : 0));
   view.setUint32(7, input.originalBytes >>> 0, false);
   view.setUint32(11, input.crc32 >>> 0, false);
   view.setUint16(15, nameBytes.length, false);
@@ -142,7 +143,9 @@ export function decodeCmpzContainer(bytes: Uint8Array): EncodedCmpzHeader {
   if (!algorithm) {
     throw new Error('Unknown compression algorithm identifier in .cmpz header.');
   }
-  const bwtOnly = (view.getUint8(6) & 1) === 1;
+  const flags = view.getUint8(6);
+  const bwtOnly = (flags & 1) === 1;
+  const stored = (flags & 4) === 4;
   const originalBytes = view.getUint32(7, false);
   const crc32 = view.getUint32(11, false);
   const nameLen = view.getUint16(15, false);
@@ -157,6 +160,7 @@ export function decodeCmpzContainer(bytes: Uint8Array): EncodedCmpzHeader {
   return {
     algorithm,
     bwtOnly,
+    stored,
     originalBytes,
     crc32,
     originalFilename,

@@ -1,3 +1,4 @@
+import { BitReader, BitWriter } from '../format/bit-io';
 import { CompressionError } from '../format/errors';
 import { decodeCanonicalSymbols, encodeCanonicalSymbols } from './huffman';
 
@@ -267,6 +268,74 @@ export function rle0Decode(symbols: Uint16Array, expectedBlockLen: number): Uint
 }
 
 const BWT_COMPACT_SINGLE_BLOCK = 0x80;
+const BWT_COMPACT_EXPGOLOMB_FLAG = 0x40;
+
+function writeExpGolomb(writer: BitWriter, x: number, k: number): void {
+  const offset = 1 << k;
+  const val = x + offset;
+  const group = Math.floor(Math.log2(val)) - k;
+  if (group > 0) {
+    writer.writeBits(0, group);
+  }
+  writer.writeBits(val, group + k + 1);
+}
+
+function readExpGolomb(reader: BitReader, k: number): number {
+  let zeros = 0;
+  while (reader.readBit() === 0) {
+    zeros++;
+    if (zeros > 24) {
+      throw new CompressionError('CORRUPT_DATA', 'BWT Exp-Golomb code overflow');
+    }
+  }
+  const restBits = zeros + k;
+  const rest = restBits > 0 ? reader.readBits(restBits) : 0;
+  return ((1 << restBits) | rest) - (1 << k);
+}
+
+function encodeRleExpGolomb(rle: Uint16Array, k: number): Uint8Array {
+  const writer = new BitWriter(Math.max(32, rle.length));
+  for (let i = 0; i < rle.length; i++) {
+    writeExpGolomb(writer, rle[i], k);
+  }
+  return writer.finish();
+}
+
+function decodeRleExpGolombToMtf(
+  payload: Uint8Array,
+  offset: number,
+  expectedBlockLen: number,
+  k: number,
+): Uint8Array {
+  const reader = new BitReader(payload, offset);
+  const out = new Uint8Array(expectedBlockLen);
+  let outPos = 0;
+  let power = 1;
+  let inRun = false;
+
+  while (outPos < expectedBlockLen) {
+    const sym = readExpGolomb(reader, k);
+    if (sym === RUNA || sym === RUNB) {
+      const add = (sym + 1) * power;
+      if (outPos + add > expectedBlockLen) {
+        throw new CompressionError('CORRUPT_DATA', 'BWT Exp-Golomb zero-run exceeds block length');
+      }
+      outPos += add;
+      power *= 2;
+      inRun = true;
+    } else {
+      if (sym > 256) {
+        throw new CompressionError('CORRUPT_DATA', `Invalid BWT RLE0 symbol: ${sym}`);
+      }
+      if (inRun) {
+        power = 1;
+        inRun = false;
+      }
+      out[outPos++] = sym - 1;
+    }
+  }
+  return out;
+}
 
 function writeVarint(target: number[], value: number): void {
   let v = value >>> 0;
@@ -323,21 +392,38 @@ export function compressBwt(input: Uint8Array, options: BwtOptions = {}): Uint8A
     return emptyHeader;
   }
 
-  // Compact single-block encoding: cuts 24B fixed header down to 3–5B for files <= blockSize.
+  // Compact single-block encoding: cuts 24B fixed header down to 2–5B for files <= blockSize.
+  // For small blocks, automatically compares canonical Huffman vs. zero-header Exp-Golomb (k=0/1)
+  // over RLE0(MTF(BWT(input))) so BWT never wastes 45B+ on a Huffman table for a 160B file.
   if (!bwtOnly && input.length <= blockSize) {
     const { transformed, primaryIndex } = forwardBwt(input);
     const mtf = mtfEncode(transformed);
     const rle = rle0Encode(mtf);
     const huff = encodeCanonicalSymbols(rle, RLE0_ALPHABET_SIZE);
 
-    const header: number[] = [BWT_COMPACT_SINGLE_BLOCK];
-    writeVarint(header, primaryIndex);
-    writeVarint(header, rle.length);
+    const huffHeader: number[] = [BWT_COMPACT_SINGLE_BLOCK];
+    writeVarint(huffHeader, primaryIndex);
+    writeVarint(huffHeader, rle.length);
 
-    const out = new Uint8Array(header.length + huff.length);
-    out.set(header, 0);
-    out.set(huff, header.length);
-    return out;
+    let best = new Uint8Array(huffHeader.length + huff.length);
+    best.set(huffHeader, 0);
+    best.set(huff, huffHeader.length);
+
+    if (input.length <= 8192) {
+      for (const k of [0, 1] as const) {
+        const egBody = encodeRleExpGolomb(rle, k);
+        const egHeader: number[] = [BWT_COMPACT_SINGLE_BLOCK | BWT_COMPACT_EXPGOLOMB_FLAG | k];
+        writeVarint(egHeader, primaryIndex);
+        if (egHeader.length + egBody.length < best.length) {
+          const candidate = new Uint8Array(egHeader.length + egBody.length);
+          candidate.set(egHeader, 0);
+          candidate.set(egBody, egHeader.length);
+          best = candidate;
+        }
+      }
+    }
+
+    return best;
   }
 
   const chunks: Uint8Array[] = [];
@@ -401,6 +487,12 @@ export function decompressBwt(
   // Compact single-block header (bit 7 set; legacy v1 blockSize <= 512 KB starts with 0x00)
   if (!bwtOnly && (payload[0] & BWT_COMPACT_SINGLE_BLOCK) !== 0) {
     const pIdx = readVarint(payload, 1);
+    if ((payload[0] & BWT_COMPACT_EXPGOLOMB_FLAG) !== 0) {
+      const k = payload[0] & 0x01;
+      const mtf = decodeRleExpGolombToMtf(payload, pIdx.nextOffset, expectedSize, k);
+      const transformed = mtfDecode(mtf);
+      return inverseBwt(transformed, pIdx.value);
+    }
     const rleLen = readVarint(payload, pIdx.nextOffset);
     const huffBytes = payload.subarray(rleLen.nextOffset);
 
